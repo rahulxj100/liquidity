@@ -10,6 +10,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+On macOS, `xgboost` requires the OpenMP runtime: `brew install libomp`.
+
 Raw data lives in `data/raw/` (gitignored — provided separately, not committed).
 
 ## Task 1 — "Good Landlord" vs "Bad Landlord"
