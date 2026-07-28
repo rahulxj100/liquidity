@@ -6,3 +6,6 @@ __pycache__/
 
 # raw data stays local, not in git history
 data/raw/*.parquet
+
+# personal reference notes, not part of submission
+src/task1_landlord/NOTES.md
