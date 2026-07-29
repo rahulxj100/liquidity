@@ -10,10 +10,11 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import joblib
 import numpy as np
 import pandas as pd
 
-from config import DATA_FINAL, DATA_INTERIM
+from config import DATA_FINAL, DATA_INTERIM, MODELS_DIR
 from src.data_loading import load_companies, load_landlords
 from src.task1_landlord import eda, features, interpret, labeling, modeling, preprocessing
 
@@ -69,19 +70,41 @@ def run_modeling(feature_table: pd.DataFrame):
     print(f"{len(numeric_cols)} numeric, {len(categorical_cols)} categorical cols")
     print("train/test:", train_df.shape, test_df.shape)
 
-    model_pipelines = {
-        "Ridge (baseline)": modeling.make_baseline(numeric_cols, categorical_cols),
-        "HistGBM (primary)": modeling.make_primary_model(numeric_cols, categorical_cols),
-        "RandomForest": modeling.make_random_forest(numeric_cols, categorical_cols),
-        "XGBoost": modeling.make_xgboost(numeric_cols, categorical_cols),
+    model_factories = {
+        "Ridge (baseline)": modeling.make_baseline,
+        "HistGBM (primary)": modeling.make_primary_model,
+        "RandomForest": modeling.make_random_forest,
+        "XGBoost": modeling.make_xgboost,
     }
-    cv_results = {name: modeling.cross_validate_model(pipe, feature_table)["mean"] for name, pipe in model_pipelines.items()}
+    cv_results = {
+        name: modeling.cross_validate_model(factory(numeric_cols, categorical_cols), feature_table)["mean"]
+        for name, factory in model_factories.items()
+    }
     comparison = pd.DataFrame(cv_results).T
-    print("\n5-fold CV comparison:\n", comparison)
+    print("\n5-fold CV comparison (untuned):\n", comparison)
 
-    primary_pipeline = model_pipelines["HistGBM (primary)"]
+    section("5b. Hyperparameter tuning")
+    tuned_results = {}
+    best_params_by_model = {}
+    for name, factory in model_factories.items():
+        search_pipe = factory(numeric_cols, categorical_cols)
+        best_params, _ = modeling.tune_model(search_pipe, modeling.PARAM_DISTRIBUTIONS[name], feature_table, n_iter=25, cv=3)
+        best_params_by_model[name] = best_params
+
+        tuned_pipe = factory(numeric_cols, categorical_cols)
+        tuned_pipe.set_params(**best_params)
+        tuned_results[name] = modeling.cross_validate_model(tuned_pipe, feature_table)["mean"]
+
+    tuned_comparison = pd.DataFrame(tuned_results).T
+    print("\nTuned comparison:\n", tuned_comparison)
+    print("\nDelta vs. untuned:\n", tuned_comparison - comparison)
+    print("\nBest params found:")
+    for name, params in best_params_by_model.items():
+        print(f"  {name}: {params}")
+
+    primary_pipeline = model_factories["HistGBM (primary)"](numeric_cols, categorical_cols)
     primary_pipeline.fit(train_df.drop(columns=[preprocessing.TARGET_COL]), train_df[preprocessing.TARGET_COL])
-    return primary_pipeline, train_df, test_df
+    return primary_pipeline, train_df, test_df, numeric_cols, categorical_cols, best_params_by_model["HistGBM (primary)"]
 
 
 def run_interpretability(primary_pipeline, test_df) -> None:
@@ -116,6 +139,32 @@ def run_interpretability(primary_pipeline, test_df) -> None:
     print("\nSaved plots to reports/figures/")
 
 
+def save_final_model(feature_table, numeric_cols, categorical_cols, best_params: dict) -> None:
+    """Refits HistGBM (with tuned params) on ALL landlords — not just the
+    train split used for CV/interpretability — and persists it for score.py.
+    Standard practice: use train/test split to validate generalization, then
+    refit the deployed artifact on all available data."""
+    section("7. Persisting final model")
+    feature_table = preprocessing.prepare_features(feature_table)
+    final_pipeline = modeling.make_primary_model(numeric_cols, categorical_cols)
+    final_pipeline.set_params(**best_params)
+    final_pipeline.fit(
+        feature_table.drop(columns=[preprocessing.TARGET_COL]), feature_table[preprocessing.TARGET_COL]
+    )
+
+    tertiles = feature_table[preprocessing.TARGET_COL].quantile([1 / 3, 2 / 3])
+    bundle = {
+        "pipeline": final_pipeline,
+        "tertile_low": float(tertiles.iloc[0]),
+        "tertile_high": float(tertiles.iloc[1]),
+        "trained_on": "full landlord_features.parquet (all landlords, tuned HistGBM params)",
+    }
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    model_path = MODELS_DIR / "landlord_scorer.joblib"
+    joblib.dump(bundle, model_path)
+    print(f"Saved final model to {model_path}")
+
+
 def main() -> None:
     landlords = load_landlords()
     companies = load_companies()
@@ -130,8 +179,9 @@ def main() -> None:
     long_df.to_parquet(DATA_INTERIM / "landlord_company_long.parquet", index=False)
     feature_table.to_parquet(DATA_FINAL / "landlord_features.parquet", index=False)
 
-    primary_pipeline, train_df, test_df = run_modeling(feature_table)
+    primary_pipeline, _, test_df, numeric_cols, categorical_cols, best_params = run_modeling(feature_table)
     run_interpretability(primary_pipeline, test_df)
+    save_final_model(feature_table, numeric_cols, categorical_cols, best_params)
 
     section("Done")
 
